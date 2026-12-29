@@ -47,12 +47,10 @@ and optional `:map` property configuration (for example mapping `location`,
 
 | Option | Default | Behavior |
 | :--- | :--- | :--- |
-| `:url` | required | Feed URL (`https://`, `http://`, `webcal://`, `webcals://`, `file://`) or local path, or zero-argument function returning one |
-| `:headers` | `nil` | Optional HTTP header alist `((NAME . VALUE) ...)` or zero-argument function returning one |
+| `:url` | required | Feed URL (`https://`, `http://`, `webcal://`, `webcals://`, `file://`), local path, or zero-argument function returning one |
+| `:headers` | `nil` | HTTP header alist `((NAME . VALUE) ...)` or zero-argument function returning one |
 | `:days-back` | `7` | Non-negative integer days before today for the rolling window start |
 | `:days-forward` | `30` | Non-negative integer days after today for the rolling window end |
-| `:http-fn` | `#'org-relay-ics--plz-request` | Transport override `(URL HEADERS)` returning `(:status INT :body STRING)` for offline testing |
-| `:now-fn` | `#'current-time` | Zero-argument clock override for deterministic window tests |
 
 ## Requirements
 
