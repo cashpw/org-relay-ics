@@ -84,9 +84,9 @@ in tests for deterministic behavior.")
 
 (defconst org-relay-ics--utc-aliases
   '("utc" "utc+0" "utc-0" "utc0" "z" "gmt" "gmt+0" "gmt-0" "gmt0" "uct"
-    "universal" "zulu" "greenwich" "etc/utc" "etc/gmt" "etc/gmt+0"
-    "etc/gmt-0" "etc/gmt0" "etc/uct" "etc/universal" "etc/zulu"
-    "etc/greenwich")
+    "universal" "zulu" "greenwich" "iceland" "etc/utc" "etc/gmt"
+    "etc/gmt+0" "etc/gmt-0" "etc/gmt0" "etc/uct" "etc/universal"
+    "etc/zulu" "etc/greenwich")
   "Timezone names normalized directly to UTC (matched case-insensitively).")
 
 (defconst org-relay-ics--windows-tz-table
@@ -428,7 +428,7 @@ Return `(:bytes STR :url-hash HEX :display STR)'."
     str))
 
 (defun org-relay-ics--sanitize-single-line (str replacement)
-  "Replace newline runs in STR with REPLACEMENT and trim, returning nil if empty."
+  "Replace consecutive newlines in STR with REPLACEMENT and trim, or return nil."
   (when (stringp str)
     (let ((clean (string-trim (replace-regexp-in-string "[\r\n]+" replacement str))))
       (unless (string-empty-p clean) clean))))
@@ -678,10 +678,9 @@ strings so Emacs never silently falls back to UTC or inverted offsets."
                (valid
                 (or (not (string= (format-time-string "%z" jan tz-name) "+0000"))
                     (not (string= (format-time-string "%z" jul tz-name) "+0000"))
-                    (and (not (string-empty-p jan-abbr))
-                         (not (string-empty-p jul-abbr))
-                         (not (member jan-abbr (list "UTC" tz-name)))
-                         (not (member jul-abbr (list "UTC" tz-name)))))))
+                    (and (member jan-abbr '("GMT" "+00"))
+                         (member jul-abbr '("GMT" "+00"))
+                         (not (string-prefix-p jan-abbr tz-name))))))
           (puthash tz-name (if valid t :invalid) org-relay-ics--tz-valid-cache)
           valid)))))
 
