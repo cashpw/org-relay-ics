@@ -170,7 +170,18 @@
                  :http-fn (lambda (&rest _) (error "Should not call HTTP")))))
         (org-relay-ics-test--expect-error
          (lambda () (org-relay-backend-pull be nil))
-         :invalid-url '("X-Evil" "quoted"))))))
+         :invalid-url '("X-Evil" "quoted"))))
+    ;; Constructor validation rejects bad types, blank URLs, and negative windows.
+    (dolist (bad-args '((:url "")
+                        (:url "   ")
+                        (:url 42)
+                        (:url "https://cal.example.com/a.ics" :days-back -1)
+                        (:url "https://cal.example.com/a.ics" :days-back "7")
+                        (:url "https://cal.example.com/a.ics" :days-forward -3)
+                        (:url "https://cal.example.com/a.ics" :headers "bad")
+                        (:url "https://cal.example.com/a.ics" :http-fn "bad")
+                        (:url "https://cal.example.com/a.ics" :now-fn 123)))
+      (should-error (apply #'org-relay-ics-create bad-args) :type 'error))))
 
 (ert-deftest org-relay-ics-secret-redaction-and-http-error-classification ()
   "Errors redact userinfo, path, query, body, and headers while classifying status."
@@ -244,13 +255,14 @@
             (with-temp-file path
               (set-buffer-multibyte nil)
               (insert ics-bytes)))
-          ;; Plain path and percent-encoded UTF-8 `file://localhost/...' never load `plz'.
-          (let ((plz-loaded-before (featurep 'plz))
-                (file-url (concat "FILE://LOCALHOST"
-                                  (replace-regexp-in-string
-                                   "café cal\\.ics" "caf%C3%A9%20cal.ics"
-                                   path t t))))
-            (dolist (target (list path file-url))
+          ;; Plain path and UTF-8 `file:///' / `file://localhost/...' never load `plz'.
+          (let* ((plz-loaded-before (featurep 'plz))
+                 (encoded (replace-regexp-in-string
+                           "café cal\\.ics" "caf%C3%A9%20cal.ics"
+                           path t t))
+                 (file-url (concat "FILE://LOCALHOST" encoded))
+                 (empty-host-url (concat "file://" encoded)))
+            (dolist (target (list path file-url empty-host-url))
               (let* ((be (org-relay-ics-create
                           :url target
                           :now-fn (lambda () (org-relay-ics-test--utc 2026 5 10 12))
@@ -393,6 +405,11 @@
             '("BEGIN:VTIMEZONE" "TZID:(UTC+03:00) Custom:Colon"
               "BEGIN:STANDARD" "DTSTART:19700101T000000"
               "TZOFFSETTO:+0300" "END:STANDARD" "END:VTIMEZONE")
+            "\r\n")
+           (string-join
+            '("BEGIN:VTIMEZONE" "TZID:CustomZone2"
+              "BEGIN:STANDARD" "DTSTART:19700101T000000"
+              "TZOFFSETTO:+0530" "END:STANDARD" "END:VTIMEZONE")
             "\r\n")))
          (ics
           (org-relay-ics-test--vcal
@@ -429,10 +446,17 @@
              :uid "tz-quoted-colon" :dtstart "20260510T090000"
              :dtstart-params "TZID=\"(UTC+03:00) Custom:Colon\""
              :summary "Quoted colon TZID")
-            ;; UTC alias TZID=Etc/UTC.
+            ;; UTC alias TZID=Etc/UTC and TZID=UTC+0.
             (org-relay-ics-test--vevent
              :uid "tz-utc" :dtstart "20260510T090000"
-             :dtstart-params "TZID=Etc/UTC" :summary "UTC alias"))))
+             :dtstart-params "TZID=Etc/UTC" :summary "UTC alias")
+            (org-relay-ics-test--vevent
+             :uid "tz-utc0" :dtstart "20260510T090000"
+             :dtstart-params "TZID=UTC+0" :summary "UTC+0 alias")
+            ;; Digit-suffixed custom TZID uses VTIMEZONE (+0530), not POSIX -0200.
+            (org-relay-ics-test--vevent
+             :uid "tz-digit" :dtstart "20260510T090000"
+             :dtstart-params "TZID=CustomZone2" :summary "Digit custom TZID"))))
          (items (org-relay-ics-test--pull-items ics)))
     (should (equal (mapcar #'org-relay-item-start items)
                    (list (org-relay-test-time 2026 5 10 16 0)
@@ -442,7 +466,9 @@
                          (org-relay-test-time 2026 5 10 9 0)
                          (org-relay-test-time 2026 5 10 13 0)
                          (org-relay-test-time 2026 5 10 6 0)
-                         (org-relay-test-time 2026 5 10 9 0))))))
+                         (org-relay-test-time 2026 5 10 9 0)
+                         (org-relay-test-time 2026 5 10 9 0)
+                         (org-relay-test-time 2026 5 10 3 30))))))
 
 (ert-deftest org-relay-ics-all-day-duration-dst-and-zero-duration-window ()
   "Handles all-day exclusive DTEND, DURATION DST semantics, and half-open boundaries."
@@ -712,6 +738,11 @@
              :dtstart "20260513T140000" :dtstart-params "TZID=America/Los_Angeles"
              :duration "PT1H" :sequence 10 :last-modified "20260509T100000Z"
              :summary "Moved standup")
+            ;; Malformed RECURRENCE-ID with higher SEQUENCE must NOT overwrite master.
+            (org-relay-ics-test--vevent
+             :uid "series-1" :recid "GARBAGE"
+             :dtstart "20260510T090000Z" :sequence 99
+             :summary "Corrupt override")
             ;; Cancelled master does NOT expand its RRULE.
             (org-relay-ics-test--vevent
              :uid "cancelled-master" :dtstart "20260510T100000Z"
@@ -757,7 +788,8 @@
                :days-back 0 :days-forward 5))
          (items (plist-get res :items))
          (by-id (org-relay-ics-test--by-id items)))
-    (should (gethash "series-1_20260510T160000Z" by-id))
+    (should (org-relay-test-item-p (gethash "series-1_20260510T160000Z" by-id)
+              :title "Standup"))
     (should-not (gethash "series-1_20260511T160000Z" by-id))
     (should-not (gethash "series-1_20260512T160000Z" by-id))
     (should-not (gethash "series-1_20260514T160000Z" by-id))

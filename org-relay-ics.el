@@ -83,9 +83,10 @@ in tests for deterministic behavior.")
   "Hash table of consumed RFC 5545 `VEVENT' property names.")
 
 (defconst org-relay-ics--utc-aliases
-  '("utc" "z" "gmt" "gmt+0" "gmt-0" "gmt0" "uct" "universal" "zulu"
-    "greenwich" "etc/utc" "etc/gmt" "etc/gmt+0" "etc/gmt-0" "etc/gmt0"
-    "etc/uct" "etc/universal" "etc/zulu" "etc/greenwich")
+  '("utc" "utc+0" "utc-0" "utc0" "z" "gmt" "gmt+0" "gmt-0" "gmt0" "uct"
+    "universal" "zulu" "greenwich" "etc/utc" "etc/gmt" "etc/gmt+0"
+    "etc/gmt-0" "etc/gmt0" "etc/uct" "etc/universal" "etc/zulu"
+    "etc/greenwich")
   "Timezone names normalized directly to UTC (matched case-insensitively).")
 
 (defconst org-relay-ics--windows-tz-table
@@ -660,10 +661,12 @@ Uses a memoized Jan/Jul `%Z'/`%z' probe and rejects POSIX offset-like
 strings so Emacs never silently falls back to UTC or inverted offsets."
   (when (and (stringp tz-name)
              (string-match-p
-              (rx bos alpha
-                  (or (+ alnum)
-                      (seq (* (in alnum "_+-")) "/" (+ (in alnum "/_+-"))))
-                  eos)
+              (rx (or (seq bos (or "EST5EDT" "CST6CDT" "MST7MDT" "PST8PDT") eos)
+                      (seq bos alpha
+                           (or (+ alpha)
+                               (seq (* (in alnum "_+-")) "/"
+                                    (+ (in alnum "/_+-"))))
+                           eos)))
               tz-name))
     (let ((cached (gethash tz-name org-relay-ics--tz-valid-cache :miss)))
       (if (not (eq cached :miss))
@@ -1243,29 +1246,29 @@ then last-seen."
                              (push uid order)
                              g)))
                 (recid-pv (gethash "RECURRENCE-ID" vevent)))
-            (if-let* ((recid-dt (and recid-pv
-                                     (org-relay-ics--parse-dt (cdr recid-pv)
-                                                              (car recid-pv)))))
-                (let* ((all-day-p (org-relay-ics--dt-all-day recid-dt))
-                       (key (if all-day-p
-                                (format "%04d%02d%02d"
-                                        (org-relay-ics--dt-year recid-dt)
-                                        (org-relay-ics--dt-month recid-dt)
-                                        (org-relay-ics--dt-day recid-dt))
-                              (format-time-string
-                               "%Y%m%dT%H%M%SZ"
-                               (seconds-to-time
-                                (org-relay-ics--encode-dt cal recid-dt))
-                               t)))
-                       (ov-tbl (plist-get group :overrides))
-                       (existing (gethash key ov-tbl)))
-                  (if existing
-                      (when (org-relay-ics--vevent-newer-p vevent existing)
-                        (puthash key vevent ov-tbl))
-                    (puthash key vevent ov-tbl)
-                    (push key (plist-get group :override-order)))
-                  (when all-day-p
-                    (puthash key t (plist-get group :override-date-keys))))
+            (if recid-pv
+                (when-let* ((recid-dt (org-relay-ics--parse-dt (cdr recid-pv)
+                                                               (car recid-pv))))
+                  (let* ((all-day-p (org-relay-ics--dt-all-day recid-dt))
+                         (key (if all-day-p
+                                  (format "%04d%02d%02d"
+                                          (org-relay-ics--dt-year recid-dt)
+                                          (org-relay-ics--dt-month recid-dt)
+                                          (org-relay-ics--dt-day recid-dt))
+                                (format-time-string
+                                 "%Y%m%dT%H%M%SZ"
+                                 (seconds-to-time
+                                  (org-relay-ics--encode-dt cal recid-dt))
+                                 t)))
+                         (ov-tbl (plist-get group :overrides))
+                         (existing (gethash key ov-tbl)))
+                    (if existing
+                        (when (org-relay-ics--vevent-newer-p vevent existing)
+                          (puthash key vevent ov-tbl))
+                      (puthash key vevent ov-tbl)
+                      (push key (plist-get group :override-order)))
+                    (when all-day-p
+                      (puthash key t (plist-get group :override-date-keys)))))
               (let ((existing (plist-get group :master)))
                 (when (or (null existing)
                           (org-relay-ics--vevent-newer-p vevent existing))
