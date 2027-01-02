@@ -1116,6 +1116,675 @@
                   :transport '("top-secret-hdr" "secret-path"))))
         (should (string-search "https://cal.example.com" (cadr err)))))))
 
+(ert-deftest org-relay-ics-plz-adapter-sync-timeouts-and-non-2xx-decode-quirk ()
+  "Sync `plz' adapter sets `:connect-timeout 5 :noquery t' and skips unibyte decode on non-2xx."
+  (skip-unless (require 'plz nil t))
+  (let ((captured nil)
+        (to-unibyte-calls 0)
+        (orig-to-unibyte (symbol-function 'org-relay-ics--to-unibyte)))
+    ;; 1. Verify `:connect-timeout 5' and `:noquery t' on 2xx.
+    (cl-letf (((symbol-function 'plz)
+               (lambda (_method _url &rest args)
+                 (setq captured args)
+                 (make-plz-response :version 1.1 :status 200
+                                    :headers nil
+                                    :body (org-relay-ics-test--vcal)))))
+      (let* ((org-relay-ics--timezone t)
+             (be (org-relay-ics-create
+                  :url "https://cal.example.com/private/feed.ics"
+                  :now-fn (lambda () (org-relay-ics-test--utc 2026 5 10 12)))))
+        (should (listp (org-relay-backend-pull be nil)))
+        (should (equal (plist-get captured :connect-timeout) 5))
+        (should (equal (plist-get captured :timeout) 30))
+        (should (eq (plist-get captured :noquery) t))))
+    ;; 2. Non-2xx response with decoded multibyte UTF-8 body skips `--to-unibyte'.
+    (cl-letf (((symbol-function 'org-relay-ics--to-unibyte)
+               (lambda (raw)
+                 (setq to-unibyte-calls (1+ to-unibyte-calls))
+                 (funcall orig-to-unibyte raw)))
+              ((symbol-function 'plz)
+               (lambda (&rest _)
+                 (signal 'plz-http-error
+                         (list "HTTP error"
+                               (make-plz-error
+                                :response (make-plz-response
+                                           :status 503 :headers nil
+                                           :body "Erreur Café 日本語 secret-503")))))))
+      (let ((be (org-relay-ics-create
+                 :url "https://cal.example.com/private/secret-tok/feed.ics")))
+        (org-relay-ics-test--expect-error
+         (lambda () (org-relay-backend-pull be nil))
+         :server-error '("secret-tok" "secret-503" "Café" "日本語"))
+        (should (zerop to-unibyte-calls))))))
+
+(ert-deftest org-relay-ics-plz-adapter-async-success-errors-and-cancel ()
+  "Async `plz' adapter handles 2xx, `:else' HTTP/curl errors, and safe P0-6 cancel."
+  (skip-unless (require 'plz nil t))
+  (let* ((org-relay-ics--timezone t)
+         (org-relay-ics-async-parse-in-subprocess nil)
+         (raw-bytes (concat "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:ap1\r\n"
+                            "DTSTART:20260510T100000Z\r\n"
+                            "SUMMARY:Caf\303\r\n \251 Async\r\n"
+                            "END:VEVENT\r\nEND:VCALENDAR\r\n"))
+         (plz-raw-body (with-temp-buffer
+                         (insert (decode-coding-string raw-bytes 'no-conversion))
+                         (buffer-string))))
+    ;; 1. Async 2xx via `:then' forwards binary options, timeouts, and `:noquery t'.
+    (let ((captured nil)
+          (got-res nil)
+          (got-err nil))
+      (cl-letf (((symbol-function 'plz)
+                 (lambda (method url &rest args)
+                   (setq captured (list :method method :url url :args args))
+                   (funcall (plist-get args :then)
+                            (make-plz-response :version 1.1 :status 200
+                                               :headers nil :body plz-raw-body))
+                   nil)))
+        (let ((be (org-relay-ics-create
+                   :url "webcal://cal.example.com/private/feed.ics"
+                   :headers '(("X-Auth" . "secret-val"))
+                   :now-fn (lambda () (org-relay-ics-test--utc 2026 5 10 12)))))
+          (org-relay-backend-pull-async
+           be nil
+           (lambda (res) (setq got-res res))
+           (lambda (err) (setq got-err err)))))
+      (should-not got-err)
+      (let ((args (plist-get captured :args)))
+        (should (eq (plist-get captured :method) 'get))
+        (should (equal (plist-get captured :url)
+                       "https://cal.example.com/private/feed.ics"))
+        (should (eq (plist-get args :as) 'response))
+        (should (plist-member args :decode))
+        (should (null (plist-get args :decode)))
+        (should (equal (plist-get args :connect-timeout) 5))
+        (should (equal (plist-get args :timeout) 30))
+        (should (eq (plist-get args :noquery) t))
+        (should (functionp (plist-get args :then)))
+        (should (functionp (plist-get args :else))))
+      (should (org-relay-test-item-p (car (plist-get got-res :items))
+                :remote-id "ap1" :title "Café Async")))
+    ;; 2. Async `:else' with `plz-error-response' (401 + multibyte body) skips `--to-unibyte'.
+    (let ((got-res nil)
+          (got-err nil)
+          (to-unibyte-calls 0)
+          (orig-to-unibyte (symbol-function 'org-relay-ics--to-unibyte)))
+      (cl-letf (((symbol-function 'org-relay-ics--to-unibyte)
+                 (lambda (raw)
+                   (setq to-unibyte-calls (1+ to-unibyte-calls))
+                   (funcall orig-to-unibyte raw)))
+                ((symbol-function 'plz)
+                 (lambda (_method _url &rest args)
+                   (funcall (plist-get args :else)
+                            (make-plz-error
+                             :message "Leaked secret-path"
+                             :response (make-plz-response
+                                        :status 401 :headers nil
+                                        :body "Non-2xx Café 日本語 secret-body")))
+                   nil)))
+        (let ((be (org-relay-ics-create
+                   :url "https://user:pw@cal.example.com/private/secret-path/a.ics"
+                   :headers '(("Authorization" . "Bearer top-secret-hdr")))))
+          (org-relay-backend-pull-async
+           be nil
+           (lambda (res) (setq got-res res))
+           (lambda (err) (setq got-err err)))))
+      (should-not got-res)
+      (should (eq (car got-err) 'org-relay-source-error))
+      (should (eq (plist-get (cddr got-err) :reason) :auth))
+      (should (zerop to-unibyte-calls))
+      (let ((rendered (format "%S" got-err)))
+        (dolist (s '("pw" "secret-path" "secret-body" "top-secret-hdr" "Café"))
+          (should-not (string-search s rendered)))))
+    ;; 3. Async `:else' curl error -> sanitized `:transport' with `:curl-error'.
+    (let ((got-err nil))
+      (cl-letf (((symbol-function 'plz)
+                 (lambda (_method _url &rest args)
+                   (funcall (plist-get args :else)
+                            (make-plz-error
+                             :message "LeakedCurlMsg secret-path"
+                             :curl-error '(28 . "Operation timeout.")))
+                   nil)))
+        (let ((be (org-relay-ics-create
+                   :url "https://cal.example.com/private/secret-path/a.ics")))
+          (org-relay-backend-pull-async
+           be nil #'ignore (lambda (err) (setq got-err err)))))
+      (should (eq (car got-err) 'org-relay-source-error))
+      (should (eq (plist-get (cddr got-err) :reason) :transport))
+      (should (equal (plist-get (cddr got-err) :curl-error)
+                     '(28 . "Operation timeout.")))
+      (should-not (string-search "secret-path" (format "%S" got-err))))
+    ;; 4. P0-6 cancel kills live process & its buffer after setting sentinel to `ignore'.
+    (let* ((pbuf (generate-new-buffer " *org-relay-ics-test-plz-cancel*"))
+           (sentinel-called nil)
+           (live-proc (make-pipe-process
+                       :name "org-relay-ics-test-plz-pipe"
+                       :buffer pbuf
+                       :noquery t
+                       :sentinel (lambda (_p _e) (setq sentinel-called t))))
+           (saved-then nil)
+           (saved-else nil)
+           (cb-called nil))
+      (unwind-protect
+          (progn
+            (cl-letf (((symbol-function 'plz)
+                       (lambda (_method _url &rest args)
+                         (setq saved-then (plist-get args :then)
+                               saved-else (plist-get args :else))
+                         live-proc)))
+              (let* ((be (org-relay-ics-create
+                          :url "https://cal.example.com/private/feed.ics"))
+                     (cancel (org-relay-backend-pull-async
+                              be nil
+                              (lambda (_) (setq cb-called :ok))
+                              (lambda (_) (setq cb-called :err)))))
+                (should (functionp cancel))
+                (should (process-live-p live-proc))
+                (should (buffer-live-p pbuf))
+                (funcall cancel)
+                ;; Second cancel is a safe no-op.
+                (funcall cancel)
+                (should-not (process-live-p live-proc))
+                (should-not (buffer-live-p pbuf))
+                (should (eq (process-sentinel live-proc) #'ignore))
+                (should-not sentinel-called)
+                ;; Late `:then' or `:else' firing after cancel is suppressed.
+                (funcall saved-then
+                         (make-plz-response :status 200 :body plz-raw-body))
+                (funcall saved-else
+                         (make-plz-error :curl-error '(28 . "Timeout")))
+                (should-not cb-called))))
+        (when (process-live-p live-proc)
+          (set-process-sentinel live-proc #'ignore)
+          (delete-process live-proc))
+        (when (buffer-live-p pbuf)
+          (let (kill-buffer-query-functions)
+            (kill-buffer pbuf)))))))
+
+;;; Section 8: Thunk redaction, async pull, and subprocess parse offload
+
+(defun org-relay-ics-test--wait-until (pred &optional timeout-secs)
+  "Pump process output until PRED returns non-nil or TIMEOUT-SECS elapses."
+  (let ((deadline (+ (float-time) (or timeout-secs 10.0))))
+    (while (and (not (funcall pred)) (< (float-time) deadline))
+      (accept-process-output nil 0.05))
+    (funcall pred)))
+
+(ert-deftest org-relay-ics-thunk-error-redaction-sync-and-async ()
+  "Failing `:url' and `:headers' thunks wrap into sanitized `:auth' errors."
+  (let ((org-relay-ics-async-parse-in-subprocess nil))
+    ;; 1. `:url' thunk error never leaks secret URL text (sync + async).
+    (let ((be (org-relay-ics-create
+               :url (lambda ()
+                      (error "Failed reading https://alice:pw99@cal.example.com/secret-url-tok"))
+               :http-fn (lambda (&rest _) (error "Should not call HTTP")))))
+      (org-relay-ics-test--expect-error
+       (lambda () (org-relay-backend-pull be nil))
+       :auth '("alice" "pw99" "secret-url-tok"))
+      (let ((got-err nil))
+        (org-relay-backend-pull-async be nil #'ignore (lambda (e) (setq got-err e)))
+        (should (eq (car got-err) 'org-relay-source-error))
+        (should (eq (plist-get (cddr got-err) :reason) :auth))
+        (dolist (s '("alice" "pw99" "secret-url-tok"))
+          (should-not (string-search s (format "%S" got-err))))))
+    ;; 2. `:headers' thunk error never leaks secret header values (sync + async).
+    (let ((be (org-relay-ics-create
+               :url "https://cal.example.com/private/secret-path/feed.ics"
+               :headers (lambda ()
+                          (error "Cannot read Bearer super-secret-hdr-42"))
+               :http-fn (lambda (&rest _) (error "Should not call HTTP")))))
+      (let ((err (org-relay-ics-test--expect-error
+                  (lambda () (org-relay-backend-pull be nil))
+                  :auth '("super-secret-hdr-42" "secret-path"))))
+        (should (equal (plist-get (cddr err) :target) "https://cal.example.com")))
+      (let ((got-err nil))
+        (org-relay-backend-pull-async be nil #'ignore (lambda (e) (setq got-err e)))
+        (should (eq (car got-err) 'org-relay-source-error))
+        (should (eq (plist-get (cddr got-err) :reason) :auth))
+        (dolist (s '("super-secret-hdr-42" "secret-path"))
+          (should-not (string-search s (format "%S" got-err))))))
+    ;; 3. Explicit `org-relay-source-error' from thunk passes through intact.
+    (let ((be (org-relay-ics-create
+               :url (lambda ()
+                      (signal 'org-relay-source-error
+                              (list "Vault locked" :reason :missing-token))))))
+      (org-relay-ics-test--expect-error
+       (lambda () (org-relay-backend-pull be nil))
+       :missing-token))
+    ;; 4. Constructor rejects non-function `:async-http-fn'.
+    (should-error
+     (org-relay-ics-create :url "https://cal.example.com/a.ics"
+                           :async-http-fn "not-a-fn")
+     :type 'error)))
+
+(ert-deftest org-relay-ics-pull-async-in-process-fallback-and-http-cancel ()
+  "Async pull supports `:async-http-fn', sync `:http-fn' fallback, library fallback, and cancel."
+  (let* ((org-relay-ics--timezone t)
+         (now (org-relay-ics-test--utc 2026 5 10 12))
+         (ics (org-relay-ics-test--vcal
+               :events (list (org-relay-ics-test--vevent
+                              :uid "ev-async-1"
+                              :dtstart "20260511T100000Z"
+                              :dtend "20260511T110000Z"
+                              :summary "Async In-Process")))))
+    ;; 1. `:async-http-fn' with subprocess disabled matches sync `pull'.
+    (let* ((org-relay-ics-async-parse-in-subprocess nil)
+           (sync-be (org-relay-ics-create
+                     :url "https://cal.example.com/private/feed.ics"
+                     :now-fn (lambda () now)
+                     :http-fn (lambda (_u _h) (list :status 200 :body ics))))
+           (async-be (org-relay-ics-create
+                      :url "https://cal.example.com/private/feed.ics"
+                      :now-fn (lambda () now)
+                      :async-http-fn
+                      (lambda (_u _h ok _err)
+                        (funcall ok (list :status 200 :body ics))
+                        nil)))
+           (sync-res (org-relay-backend-pull sync-be nil))
+           (async-res nil)
+           (async-err nil))
+      (org-relay-backend-pull-async
+       async-be nil
+       (lambda (r) (setq async-res r))
+       (lambda (e) (setq async-err e)))
+      (should-not async-err)
+      (should (equal async-res sync-res))
+      ;; 2. Custom sync `:http-fn' works cleanly under `pull-async'.
+      (let ((fallback-res nil))
+        (org-relay-backend-pull-async
+         sync-be nil (lambda (r) (setq fallback-res r)) #'ignore)
+        (should (equal fallback-res sync-res))))
+    ;; 3. Missing `locate-library' falls back to in-process even when forced.
+    (let ((org-relay-ics-async-parse-in-subprocess t)
+          (org-relay-ics--force-subprocess-in-tests t)
+          (got-res nil))
+      (cl-letf (((symbol-function 'locate-library) (lambda (&rest _) nil))
+                ((symbol-function 'make-process)
+                 (lambda (&rest _) (error "Subprocess must not spawn"))))
+        (let ((be (org-relay-ics-create
+                   :url "https://cal.example.com/private/feed.ics"
+                   :now-fn (lambda () now)
+                   :async-http-fn
+                   (lambda (_u _h ok _err)
+                     (funcall ok (list :status 200 :body ics))
+                     nil))))
+          (org-relay-backend-pull-async
+           be nil (lambda (r) (setq got-res r)) #'ignore)))
+      (should (org-relay-test-item-p (car (plist-get got-res :items))
+                :remote-id "ev-async-1" :title "Async In-Process")))
+    ;; 4. Cancelling during in-flight `:async-http-fn' invokes transport cancel and suppresses callbacks.
+    (let* ((org-relay-ics-async-parse-in-subprocess nil)
+           (saved-ok nil)
+           (transport-cancelled nil)
+           (cb-called nil)
+           (be (org-relay-ics-create
+                :url "https://cal.example.com/private/feed.ics"
+                :now-fn (lambda () now)
+                :async-http-fn
+                (lambda (_u _h ok _err)
+                  (setq saved-ok ok)
+                  (lambda () (setq transport-cancelled t)))))
+           (cancel (org-relay-backend-pull-async
+                    be nil
+                    (lambda (_) (setq cb-called :ok))
+                    (lambda (_) (setq cb-called :err)))))
+      (should (functionp cancel))
+      (funcall cancel)
+      (should transport-cancelled)
+      (funcall saved-ok (list :status 200 :body ics))
+      (should-not cb-called))))
+
+(ert-deftest org-relay-ics-pull-async-subprocess-utf8-roundtrip-and-permissions ()
+  "Real subprocess worker round-trips UTF-8 (`Café'/`日本語'), `:seen', and `0600' temp files."
+  (let* ((org-relay-ics-async-parse-in-subprocess t)
+         (org-relay-ics--force-subprocess-in-tests t)
+         (org-relay-ics--timezone "America/Los_Angeles")
+         (now (org-relay-ics-test--utc 2026 5 10 12 0 0))
+         (secret-url "https://alice:pw@cal.example.com/private/super-secret-subproc/feed.ics")
+         (raw-ics
+          (concat "\357\273\277"
+                  "BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"
+                  "BEGIN:VEVENT\r\nUID:utf8-1\r\n"
+                  "DTSTART;TZID=America/Los_Angeles:20260511T090000\r\n"
+                  "DTEND;TZID=America/Los_Angeles:20260511T100000\r\n"
+                  "SUMMARY:Caf\303\r\n \251 Standup\r\n"
+                  "DESCRIPTION:" (encode-coding-string "日本語メモ" 'utf-8) "\r\n"
+                  "END:VEVENT\r\n"
+                  "BEGIN:VEVENT\r\nUID:utf8-jp\r\n"
+                  "DTSTART:20260512T100000Z\r\n"
+                  "DTEND:20260512T110000Z\r\n"
+                  "SUMMARY:" (encode-coding-string "日本語ミーティング" 'utf-8) "\r\n"
+                  "END:VEVENT\r\n"
+                  "END:VCALENDAR\r\n"))
+         (url-hash (secure-hash 'sha256 secret-url))
+         (prior-cursor
+          (list :url-hash url-hash
+                :seen (list (list "vanished-ev"
+                                  (org-relay-ics--utc-epoch 2026 5 11 16 0 0)
+                                  (org-relay-ics--utc-epoch 2026 5 11 17 0 0)))))
+         (sync-be (org-relay-ics-create
+                   :url secret-url :now-fn (lambda () now)
+                   :http-fn (lambda (_u _h) (list :status 200 :body raw-ics))))
+         (async-be (org-relay-ics-create
+                    :url secret-url :now-fn (lambda () now)
+                    :async-http-fn
+                    (lambda (_u _h ok _err)
+                      (funcall ok (list :status 200 :body raw-ics))
+                      nil)))
+         (expected (org-relay-backend-pull sync-be prior-cursor))
+         (observed-cmd nil)
+         (observed-req-file nil)
+         (observed-req-modes nil)
+         (observed-ics-file nil)
+         (observed-ics-modes nil)
+         (observed-stdout-buf nil)
+         (observed-stderr-buf nil)
+         (orig-make-process (symbol-function 'make-process))
+         (got-res nil)
+         (got-err nil))
+    (cl-letf (((symbol-function 'make-process)
+               (lambda (&rest args)
+                 (setq observed-cmd (plist-get args :command)
+                       observed-req-file (car (last observed-cmd))
+                       observed-req-modes (file-modes observed-req-file)
+                       observed-stdout-buf (plist-get args :buffer)
+                       observed-stderr-buf (process-buffer (plist-get args :stderr)))
+                 (let ((req (let ((coding-system-for-read 'utf-8-emacs-unix))
+                              (with-temp-buffer
+                                (insert-file-contents observed-req-file)
+                                (goto-char (point-min))
+                                (read (current-buffer))))))
+                   (setq observed-ics-file (plist-get req :ics-file)
+                         observed-ics-modes (file-modes observed-ics-file)))
+                 (apply orig-make-process args))))
+      (org-relay-backend-pull-async
+       async-be prior-cursor
+       (lambda (res) (setq got-res res))
+       (lambda (err) (setq got-err err)))
+      (should (org-relay-ics-test--wait-until (lambda () (or got-res got-err)))))
+    (should-not got-err)
+    (should observed-cmd)
+    ;; Secret URL must never appear on subprocess argv.
+    (dolist (arg observed-cmd)
+      (should-not (string-search "super-secret-subproc" arg))
+      (should-not (string-search "alice" arg)))
+    ;; Both staged temp files must be mode 0600 and deleted after completion.
+    (should (eql (logand observed-req-modes #o777) #o600))
+    (should (eql (logand observed-ics-modes #o777) #o600))
+    (should-not (file-exists-p observed-req-file))
+    (should-not (file-exists-p observed-ics-file))
+    ;; Worker buffers, active registry, and `kill-emacs-hook' are cleaned up.
+    (should-not (buffer-live-p observed-stdout-buf))
+    (should-not (buffer-live-p observed-stderr-buf))
+    (should (null org-relay-ics--active-workers))
+    (should-not (memq #'org-relay-ics--cleanup-all-workers kill-emacs-hook))
+    ;; Output matches sync pull exactly, including UTF-8 titles/bodies and vanished IDs.
+    (should (equal got-res expected))
+    (let ((by-id (org-relay-ics-test--by-id (plist-get got-res :items))))
+      (should (org-relay-test-item-p (gethash "utf8-1" by-id)
+                :title "Café Standup" :body "日本語メモ"))
+      (should (org-relay-test-item-p (gethash "utf8-jp" by-id)
+                :title "日本語ミーティング")))
+    (should (equal (plist-get got-res :deleted-ids) '("vanished-ev")))))
+
+(ert-deftest org-relay-ics-pull-async-subprocess-structured-error-propagation ()
+  "Real subprocess worker propagates structured `org-relay-source-error' cleanly."
+  (let* ((org-relay-ics-async-parse-in-subprocess t)
+         (org-relay-ics--force-subprocess-in-tests t)
+         (org-relay-ics--timezone t)
+         (now (org-relay-ics-test--utc 2026 5 10 12))
+         (be (org-relay-ics-create
+              :url "https://alice:pw@cal.example.com/private/secret-err-tok/feed.ics"
+              :now-fn (lambda () now)
+              :async-http-fn
+              (lambda (_u _h ok _err)
+                (funcall ok (list :status 200
+                                  :body "<html><body>Captive Portal</body></html>"))
+                nil)))
+         (observed-req nil)
+         (observed-ics nil)
+         (orig-make-process (symbol-function 'make-process))
+         (got-res nil)
+         (got-err nil))
+    (cl-letf (((symbol-function 'make-process)
+               (lambda (&rest args)
+                 (setq observed-req (car (last (plist-get args :command))))
+                 (let ((req (with-temp-buffer
+                              (insert-file-contents observed-req)
+                              (goto-char (point-min))
+                              (read (current-buffer)))))
+                   (setq observed-ics (plist-get req :ics-file)))
+                 (apply orig-make-process args))))
+      (org-relay-backend-pull-async
+       be nil
+       (lambda (res) (setq got-res res))
+       (lambda (err) (setq got-err err)))
+      (should (org-relay-ics-test--wait-until (lambda () (or got-res got-err)))))
+    (should-not got-res)
+    (should (eq (car got-err) 'org-relay-source-error))
+    (should (eq (plist-get (cddr got-err) :reason) :invalid-ics))
+    (should (equal (plist-get (cddr got-err) :target) "https://cal.example.com"))
+    (dolist (s '("alice" "pw" "secret-err-tok"))
+      (should-not (string-search s (format "%S" got-err))))
+    (should-not (file-exists-p observed-req))
+    (should-not (file-exists-p observed-ics))
+    (should (null org-relay-ics--active-workers))
+    (should-not (memq #'org-relay-ics--cleanup-all-workers kill-emacs-hook))))
+
+(ert-deftest org-relay-ics-pull-async-subprocess-local-file-never-deleted ()
+  "Local `:file' path passes directly to worker with `own-ics-file-p' nil and is never deleted."
+  (let* ((org-relay-ics-async-parse-in-subprocess t)
+         (org-relay-ics--force-subprocess-in-tests t)
+         (org-relay-ics--timezone t)
+         (dir (make-temp-file "org-relay-ics-subproc-file-" t))
+         (path (expand-file-name "local-café.ics" dir))
+         (ics-bytes
+          (encode-coding-string
+           (org-relay-ics-test--vcal
+            :events (list (org-relay-ics-test--vevent
+                           :uid "local-sub-1"
+                           :dtstart "20260510T100000Z"
+                           :dtend "20260510T110000Z"
+                           :summary "Local Café 日本語")))
+           'utf-8)))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'no-conversion))
+            (with-temp-file path
+              (set-buffer-multibyte nil)
+              (insert ics-bytes)))
+          ;; 1. Successful pull parses local file directly without deleting it.
+          (let* ((be (org-relay-ics-create
+                      :url path
+                      :now-fn (lambda () (org-relay-ics-test--utc 2026 5 10 12))
+                      :http-fn (lambda (&rest _) (error "HTTP must not run"))))
+                 (observed-req nil)
+                 (observed-ics-file nil)
+                 (orig-make-process (symbol-function 'make-process))
+                 (got-res nil)
+                 (got-err nil))
+            (cl-letf (((symbol-function 'make-process)
+                       (lambda (&rest args)
+                         (setq observed-req (car (last (plist-get args :command))))
+                         (let ((req (let ((coding-system-for-read 'utf-8-emacs-unix))
+                                      (with-temp-buffer
+                                        (insert-file-contents observed-req)
+                                        (goto-char (point-min))
+                                        (read (current-buffer))))))
+                           (setq observed-ics-file (plist-get req :ics-file)))
+                         (apply orig-make-process args))))
+              (org-relay-backend-pull-async
+               be nil
+               (lambda (r) (setq got-res r))
+               (lambda (e) (setq got-err e)))
+              (should (org-relay-ics-test--wait-until (lambda () (or got-res got-err)))))
+            (should-not got-err)
+            (should (equal observed-ics-file path))
+            (should (file-exists-p path))
+            (should-not (file-exists-p observed-req))
+            (should (org-relay-test-item-p (car (plist-get got-res :items))
+                      :remote-id "local-sub-1" :title "Local Café 日本語")))
+          ;; 2. Cancelling a local `:file' subprocess pull never deletes the user's file.
+          (let* ((be (org-relay-ics-create
+                      :url path
+                      :now-fn (lambda () (org-relay-ics-test--utc 2026 5 10 12))))
+                 (cancel (org-relay-backend-pull-async be nil #'ignore #'ignore)))
+            (should (functionp cancel))
+            (funcall cancel)
+            (should (file-exists-p path))
+            (should (null org-relay-ics--active-workers)))
+          ;; 3. Missing local file propagates `:file-error' without leaking directory.
+          (let* ((missing (expand-file-name "missing-local.ics" dir))
+                 (be-miss (org-relay-ics-create
+                           :url missing
+                           :now-fn (lambda () (org-relay-ics-test--utc 2026 5 10 12))))
+                 (got-err nil))
+            (org-relay-backend-pull-async
+             be-miss nil #'ignore (lambda (e) (setq got-err e)))
+            (should (org-relay-ics-test--wait-until (lambda () got-err)))
+            (should (eq (car got-err) 'org-relay-source-error))
+            (should (eq (plist-get (cddr got-err) :reason) :file-error))
+            (should-not (string-search dir (format "%S" got-err)))))
+      (delete-directory dir t))))
+
+(ert-deftest org-relay-ics-pull-async-subprocess-cancel-timeout-and-kill-emacs ()
+  "Subprocess cancel, timeout, and `kill-emacs-hook' clean up proc, buffers, timer, and temp files."
+  (let* ((org-relay-ics-async-parse-in-subprocess t)
+         (org-relay-ics--force-subprocess-in-tests t)
+         (org-relay-ics--timezone t)
+         (now (org-relay-ics-test--utc 2026 5 10 12))
+         (ics (org-relay-ics-test--vcal
+               :events (list (org-relay-ics-test--vevent
+                              :uid "ev-cancel" :dtstart "20260510T100000Z"
+                              :summary "Cancel me")))))
+    (cl-flet ((make-holding-proc (&rest args)
+                ;; Keep worker alive via a pipe process so cancel/timeout/shutdown run while live.
+                (make-pipe-process
+                 :name (plist-get args :name)
+                 :buffer (plist-get args :buffer)
+                 :coding (plist-get args :coding)
+                 :noquery t
+                 :sentinel (plist-get args :sentinel))))
+      ;; 1. Explicit cancel cleans up proc, stderr, buffers, owned temp files, and hook.
+      (let ((observed-proc nil)
+            (observed-stderr nil)
+            (observed-stdout-buf nil)
+            (observed-stderr-buf nil)
+            (observed-req nil)
+            (observed-ics nil)
+            (cb-called nil))
+        (cl-letf (((symbol-function 'make-process)
+                   (lambda (&rest args)
+                     (setq observed-req (car (last (plist-get args :command)))
+                           observed-stdout-buf (plist-get args :buffer)
+                           observed-stderr (plist-get args :stderr)
+                           observed-stderr-buf (process-buffer observed-stderr))
+                     (let ((req (with-temp-buffer
+                                  (insert-file-contents observed-req)
+                                  (goto-char (point-min))
+                                  (read (current-buffer)))))
+                       (setq observed-ics (plist-get req :ics-file)))
+                     (setq observed-proc
+                           (apply #'make-holding-proc args)))))
+          (let* ((be (org-relay-ics-create
+                      :url "https://cal.example.com/private/feed.ics"
+                      :now-fn (lambda () now)
+                      :async-http-fn
+                      (lambda (_u _h ok _err)
+                        (funcall ok (list :status 200 :body ics))
+                        nil)))
+                 (cancel (org-relay-backend-pull-async
+                          be nil
+                          (lambda (_) (setq cb-called :ok))
+                          (lambda (_) (setq cb-called :err)))))
+            (should (functionp cancel))
+            (should (process-live-p observed-proc))
+            (should (file-exists-p observed-req))
+            (should (file-exists-p observed-ics))
+            (should (memq #'org-relay-ics--cleanup-all-workers kill-emacs-hook))
+            (funcall cancel)
+            (should-not (process-live-p observed-proc))
+            (should-not (process-live-p observed-stderr))
+            (should-not (buffer-live-p observed-stdout-buf))
+            (should-not (buffer-live-p observed-stderr-buf))
+            (should-not (file-exists-p observed-req))
+            (should-not (file-exists-p observed-ics))
+            (should (null org-relay-ics--active-workers))
+            (should-not (memq #'org-relay-ics--cleanup-all-workers kill-emacs-hook))
+            (should-not cb-called))))
+      ;; 2. Timeout callback cleans up and reports `:timeout' error.
+      (let ((captured-timeout-fn nil)
+            (observed-proc nil)
+            (observed-req nil)
+            (observed-ics nil)
+            (got-err nil)
+            (orig-rat (symbol-function 'run-at-time)))
+        (cl-letf (((symbol-function 'make-process)
+                   (lambda (&rest args)
+                     (setq observed-req (car (last (plist-get args :command))))
+                     (let ((req (with-temp-buffer
+                                  (insert-file-contents observed-req)
+                                  (goto-char (point-min))
+                                  (read (current-buffer)))))
+                       (setq observed-ics (plist-get req :ics-file)))
+                     (setq observed-proc
+                           (apply #'make-holding-proc args))))
+                  ((symbol-function 'run-at-time)
+                   (lambda (time repeat fn &rest fn-args)
+                     (setq captured-timeout-fn (lambda () (apply fn fn-args)))
+                     (funcall orig-rat time repeat #'ignore))))
+          (let ((be (org-relay-ics-create
+                     :url "https://cal.example.com/private/feed.ics"
+                     :now-fn (lambda () now)
+                     :async-http-fn
+                     (lambda (_u _h ok _err)
+                       (funcall ok (list :status 200 :body ics))
+                       nil))))
+            (org-relay-backend-pull-async
+             be nil #'ignore (lambda (e) (setq got-err e)))
+            (should (functionp captured-timeout-fn))
+            (funcall captured-timeout-fn)))
+        (should (eq (car got-err) 'org-relay-source-error))
+        (should (eq (plist-get (cddr got-err) :reason) :timeout))
+        (should-not (process-live-p observed-proc))
+        (should-not (file-exists-p observed-req))
+        (should-not (file-exists-p observed-ics))
+        (should (null org-relay-ics--active-workers))
+        (should-not (memq #'org-relay-ics--cleanup-all-workers kill-emacs-hook)))
+      ;; 3. `kill-emacs-hook' handler cleans up live worker and owned temp files.
+      (let ((observed-proc nil)
+            (observed-req nil)
+            (observed-ics nil)
+            (cb-called nil))
+        (cl-letf (((symbol-function 'make-process)
+                   (lambda (&rest args)
+                     (setq observed-req (car (last (plist-get args :command))))
+                     (let ((req (with-temp-buffer
+                                  (insert-file-contents observed-req)
+                                  (goto-char (point-min))
+                                  (read (current-buffer)))))
+                       (setq observed-ics (plist-get req :ics-file)))
+                     (setq observed-proc
+                           (apply #'make-holding-proc args)))))
+          (let ((be (org-relay-ics-create
+                     :url "https://cal.example.com/private/feed.ics"
+                     :now-fn (lambda () now)
+                     :async-http-fn
+                     (lambda (_u _h ok _err)
+                       (funcall ok (list :status 200 :body ics))
+                       nil))))
+            (org-relay-backend-pull-async
+             be nil
+             (lambda (_) (setq cb-called :ok))
+             (lambda (_) (setq cb-called :err)))
+            (should (memq #'org-relay-ics--cleanup-all-workers kill-emacs-hook))
+            (org-relay-ics--cleanup-all-workers)))
+        (should-not (process-live-p observed-proc))
+        (should-not (file-exists-p observed-req))
+        (should-not (file-exists-p observed-ics))
+        (should (null org-relay-ics--active-workers))
+        (should-not (memq #'org-relay-ics--cleanup-all-workers kill-emacs-hook))
+        (should-not cb-called)))))
+
 (provide 'org-relay-ics-test)
 
 ;;; org-relay-ics-test.el ends here

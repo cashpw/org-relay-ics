@@ -55,6 +55,20 @@
 
 ;;; Section 1: Constants, variables, and backend struct
 
+(defgroup org-relay-ics nil
+  "Read-only ICS calendar backend for `org-relay'."
+  :group 'org-relay
+  :prefix "org-relay-ics-")
+
+(defcustom org-relay-ics-async-parse-in-subprocess t
+  "When non-nil, offload async ICS parsing to a batch Emacs subprocess.
+Keeps RFC 5545 parsing and `RRULE' expansion off the main UI thread
+during `org-relay-backend-pull-async'.  Falls back to in-process
+parsing in batch mode or when required libraries are not found on
+`load-path'."
+  :type 'boolean
+  :group 'org-relay-ics)
+
 (defvar org-relay-ics--timezone nil
   "Timezone override for local window bounds and floating timestamps.
 When nil, Emacs's current local timezone is used.  Bind dynamically
@@ -63,8 +77,21 @@ in tests for deterministic behavior.")
 (defconst org-relay-ics--unix-epoch-abs 719163
   "Calendar absolute day number of 1970-01-01.")
 
+(defconst org-relay-ics--connect-timeout 5
+  "HTTP connection timeout in seconds passed to `plz'.")
+
 (defconst org-relay-ics--http-timeout 30
   "HTTP timeout in seconds passed to `plz'.")
+
+(defvar org-relay-ics--subprocess-timeout 30
+  "Maximum wall-clock seconds allowed for an async parse subprocess.")
+
+(defvar org-relay-ics--force-subprocess-in-tests nil
+  "When non-nil, allow subprocess parse offload in `noninteractive' Emacs.
+Intended strictly for tests.")
+
+(defvar org-relay-ics--active-workers nil
+  "Active zero-argument cleanup thunks for live parse worker subprocesses.")
 
 (defconst org-relay-ics--max-rrule-periods 10000
   "Hard upper bound on period iterations per `RRULE' expansion.")
@@ -189,6 +216,7 @@ in tests for deterministic behavior.")
   days-back
   days-forward
   http-fn
+  async-http-fn
   now-fn)
 
 (cl-defun org-relay-ics-create
@@ -197,6 +225,7 @@ in tests for deterministic behavior.")
           (days-back 7)
           (days-forward 30)
           (http-fn #'org-relay-ics--plz-request)
+          (async-http-fn nil)
           (now-fn #'current-time))
   "Create a read-only `org-relay-ics' backend.
 URL is a non-empty string or zero-argument function returning a feed
@@ -204,8 +233,10 @@ URL (`https://', `http://', `webcal://', `webcals://', `file://') or
 local filesystem path.  HEADERS is an optional alist of HTTP header
 string pairs or zero-argument function returning one.  DAYS-BACK and
 DAYS-FORWARD are non-negative integers defining the rolling sync
-window around now (defaults 7 and 30).  HTTP-FN overrides the HTTP
-transport adapter for testing.  NOW-FN overrides `current-time'."
+window around now (defaults 7 and 30).  HTTP-FN overrides the
+synchronous HTTP transport adapter for testing.  ASYNC-HTTP-FN
+optionally overrides the asynchronous HTTP transport adapter for
+testing.  NOW-FN overrides `current-time'."
   (unless (or (functionp url)
               (and (stringp url) (not (string-blank-p url))))
     (error "Option `:url' must be a non-empty string or 0-arg function"))
@@ -217,6 +248,8 @@ transport adapter for testing.  NOW-FN overrides `current-time'."
     (error "Option `:days-forward' must be a non-negative integer"))
   (unless (functionp http-fn)
     (error "Option `:http-fn' must be a function"))
+  (unless (or (null async-http-fn) (functionp async-http-fn))
+    (error "Option `:async-http-fn' must be nil or a function"))
   (unless (functionp now-fn)
     (error "Option `:now-fn' must be a function"))
   (org-relay-ics--make
@@ -225,6 +258,7 @@ transport adapter for testing.  NOW-FN overrides `current-time'."
    :days-back days-back
    :days-forward days-forward
    :http-fn http-fn
+   :async-http-fn async-http-fn
    :now-fn now-fn))
 
 ;;; Section 2: URL normalization, secret redaction, and transport
@@ -252,9 +286,19 @@ Never includes userinfo, path, or query string."
   "Evaluate and validate `:url' on BACKEND into a target plist.
 Return `(:kind :http :url URL :canonical URL :display DISPLAY)' or
 `(:kind :file :path PATH :canonical PATH :display DISPLAY)'.  Signal
-`org-relay-source-error' with `:reason :invalid-url' on invalid URLs."
+`org-relay-source-error' with `:reason :invalid-url' on invalid URLs,
+or `:reason :auth' if a `:url' thunk fails."
   (let* ((raw-spec (org-relay-ics-url backend))
-         (raw (if (functionp raw-spec) (funcall raw-spec) raw-spec)))
+         (raw (if (functionp raw-spec)
+                  (condition-case err
+                      (funcall raw-spec)
+                    (org-relay-source-error
+                     (signal (car err) (cdr err)))
+                    (error
+                     (ignore err)
+                     (org-relay-ics--error
+                      :auth "ICS URL resolution failed")))
+                raw-spec)))
     (unless (and (stringp raw) (not (string-blank-p raw)))
       (org-relay-ics--error :invalid-url "ICS source URL is missing or empty"))
     (let ((trimmed (string-trim raw))
@@ -311,6 +355,33 @@ Return `(:kind :http :url URL :canonical URL :display DISPLAY)' or
     (encode-coding-string raw 'no-conversion))
    (t (encode-coding-string raw 'utf-8-unix))))
 
+(defun org-relay-ics--plz-response->plist (resp)
+  "Convert `plz-response' RESP into `(:status INT :body STR)'.
+Only converts `:body' to unibyte on 2xx responses so `plz''s non-2xx
+decoded body quirk never runs through `org-relay-ics--to-unibyte' and
+error response bodies are discarded."
+  (let ((status (plz-response-status resp)))
+    (list :status status
+          :body (if (and (integerp status) (<= 200 status 299))
+                    (org-relay-ics--to-unibyte (plz-response-body resp))
+                  ""))))
+
+(defun org-relay-ics--plz-transport-error (display err-obj)
+  "Build sanitized `org-relay-source-error' data for DISPLAY and ERR-OBJ."
+  (let* ((curl-err (and err-obj (plz-error-p err-obj)
+                        (plz-error-curl-error err-obj)))
+         (code (and (consp curl-err) (integerp (car curl-err))
+                    (car curl-err)))
+         (desc (and code (stringp (cdr curl-err)) (cdr curl-err)))
+         (detail (cond
+                  ((and code desc) (format "curl error %d: %s" code desc))
+                  (code (format "curl error %d" code))
+                  (t "HTTP transport failure"))))
+    (list (format "ICS HTTP transport error for %s: %s" display detail)
+          :reason :transport
+          :target display
+          :curl-error (when code (cons code desc)))))
+
 (defun org-relay-ics--plz-request (url headers)
   "Fetch URL with optional HEADERS synchronously via lazy-loaded `plz'.
 Return `(:status INT :body UNIBYTE-STRING)' or signal a sanitized
@@ -322,7 +393,9 @@ Return `(:status INT :body UNIBYTE-STRING)' or signal a sanitized
   (let* ((display (org-relay-ics--redact-url url))
          (args (append (when headers (list :headers headers))
                        (list :as 'response :decode nil
+                             :connect-timeout org-relay-ics--connect-timeout
                              :timeout org-relay-ics--http-timeout
+                             :noquery t
                              :then 'sync)))
          (resp
           (condition-case err
@@ -330,27 +403,189 @@ Return `(:status INT :body UNIBYTE-STRING)' or signal a sanitized
             (plz-error
              (let ((err-obj (cl-find-if #'plz-error-p (cdr err))))
                (or (and err-obj (plz-error-response err-obj))
-                   (let* ((curl-err (and err-obj (plz-error-curl-error err-obj)))
-                          (code (and (consp curl-err) (integerp (car curl-err))
-                                     (car curl-err)))
-                          (desc (and code (stringp (cdr curl-err)) (cdr curl-err)))
-                          (detail (cond
-                                   ((and code desc) (format "curl error %d: %s" code desc))
-                                   (code (format "curl error %d" code))
-                                   (t "HTTP transport failure"))))
-                     (org-relay-ics--error
-                      :transport
-                      (format "ICS HTTP transport error for %s: %s" display detail)
-                      :target display
-                      :curl-error (when code (cons code desc)))))))
+                   (signal 'org-relay-source-error
+                           (org-relay-ics--plz-transport-error
+                            display err-obj)))))
             (error
              (ignore err)
              (org-relay-ics--error
               :transport
               (format "ICS HTTP transport error for %s: transport failed" display)
               :target display)))))
-    (list :status (plz-response-status resp)
-          :body (org-relay-ics--to-unibyte (plz-response-body resp)))))
+    (org-relay-ics--plz-response->plist resp)))
+
+(defun org-relay-ics--plz-request-async (url headers on-success on-error)
+  "Fetch URL with optional HEADERS asynchronously via lazy-loaded `plz'.
+Invoke ON-SUCCESS with `(:status INT :body STR)' or ON-ERROR with a
+sanitized `org-relay-source-error' error list.  Return a
+zero-argument cancel thunk or nil."
+  (if (not (or (fboundp 'plz) (require 'plz nil t)))
+      (progn
+        (funcall on-error
+                 (list 'org-relay-source-error
+                       "Package `plz' is required for `org-relay-ics' HTTP feeds"
+                       :reason :missing-dependency))
+        nil)
+    (let ((display (org-relay-ics--redact-url url))
+          (cancelled nil)
+          (done nil)
+          (proc nil))
+      (cl-flet
+          ((deliver-plz-error (err-obj)
+             (unless (or cancelled done)
+               (setq done t)
+               (let ((resp (and (plz-error-p err-obj)
+                                (plz-error-response err-obj))))
+                 (if resp
+                     (funcall on-success
+                              (org-relay-ics--plz-response->plist resp))
+                   (funcall on-error
+                            (cons 'org-relay-source-error
+                                  (org-relay-ics--plz-transport-error
+                                   display err-obj))))))))
+        (let ((args (append
+                     (when headers (list :headers headers))
+                     (list :as 'response :decode nil
+                           :connect-timeout org-relay-ics--connect-timeout
+                           :timeout org-relay-ics--http-timeout
+                           :noquery t
+                           :then (lambda (resp)
+                                   (unless (or cancelled done)
+                                     (setq done t)
+                                     (funcall on-success
+                                              (org-relay-ics--plz-response->plist
+                                               resp))))
+                           :else #'deliver-plz-error))))
+          (condition-case err
+              (setq proc (apply #'plz 'get url args))
+            (plz-error
+             (deliver-plz-error (cl-find-if #'plz-error-p (cdr err))))
+            (error
+             (ignore err)
+             (unless (or cancelled done)
+               (setq done t)
+               (funcall
+                on-error
+                (list 'org-relay-source-error
+                      (format "ICS HTTP transport error for %s: transport failed"
+                              display)
+                      :reason :transport
+                      :target display)))))))
+      (unless (or cancelled done)
+        (lambda ()
+          (unless cancelled
+            (setq cancelled t)
+            (when (and proc (process-live-p proc))
+              (let ((pbuf (process-buffer proc)))
+                (set-process-sentinel proc #'ignore)
+                (delete-process proc)
+                (when (buffer-live-p pbuf)
+                  (let (kill-buffer-query-functions)
+                    (kill-buffer pbuf)))))))))))
+
+(defun org-relay-ics--read-local-file (path display)
+  "Read raw unibyte bytes from local ICS file PATH for DISPLAY."
+  (condition-case nil
+      (with-temp-buffer
+        (set-buffer-multibyte nil)
+        (insert-file-contents-literally path)
+        (buffer-string))
+    (file-error
+     (org-relay-ics--error
+      :file-error (format "Cannot read local ICS file: %s" display)
+      :target display))))
+
+(defun org-relay-ics--resolve-headers (backend display)
+  "Evaluate and validate `:headers' on BACKEND for DISPLAY.
+Return an alist of `(NAME . VALUE)' pairs or nil.  Signals sanitized
+`org-relay-source-error' on invalid headers or thunk failure."
+  (let* ((raw-hdrs (org-relay-ics-headers backend))
+         (headers (if (functionp raw-hdrs)
+                      (condition-case err
+                          (funcall raw-hdrs)
+                        (org-relay-source-error
+                         (signal (car err) (cdr err)))
+                        (error
+                         (ignore err)
+                         (org-relay-ics--error
+                          :auth "ICS header resolution failed"
+                          :target display)))
+                    raw-hdrs)))
+    (when headers
+      (unless (proper-list-p headers)
+        (org-relay-ics--error
+         :invalid-headers
+         "ICS `:headers' must be a list of (NAME . VALUE) pairs"))
+      (dolist (pair headers)
+        (unless (and (consp pair)
+                     (stringp (car pair))
+                     (not (string-blank-p (car pair)))
+                     (not (string-match-p "[\r\n:]" (car pair)))
+                     (stringp (cdr pair))
+                     (not (string-match-p "[\r\n]" (cdr pair))))
+          (org-relay-ics--error
+           :invalid-headers
+           "ICS `:headers' contains an invalid header pair"))))
+    headers))
+
+(defun org-relay-ics--classify-http-response (resp display)
+  "Validate HTTP response plist RESP for DISPLAY and return unibyte bytes."
+  (let ((status (and (listp resp) (plist-get resp :status)))
+        (body (and (listp resp) (plist-get resp :body))))
+    (cond
+     ((and (integerp status) (<= 200 status 299))
+      (org-relay-ics--to-unibyte (or body "")))
+     ((integerp status)
+      (org-relay-ics--error
+       (cond
+        ((memq status '(401 403)) :auth)
+        ((memq status '(404 410)) :not-found)
+        ((= status 429) :rate-limited)
+        ((<= 500 status 599) :server-error)
+        (t :http-error))
+       (format "ICS HTTP error %d for %s" status display)
+       :status status :target display))
+     (t
+      (org-relay-ics--error
+       :transport (format "Invalid HTTP response for %s" display)
+       :target display)))))
+
+(defun org-relay-ics--http-dispatch-async (backend url headers on-success on-error)
+  "Dispatch an async HTTP GET for BACKEND to URL with HEADERS.
+Invokes ON-SUCCESS with a response plist or ON-ERROR with error data.
+Return a zero-argument cancel thunk or nil."
+  (let ((async-fn (org-relay-ics-async-http-fn backend))
+        (sync-fn (org-relay-ics-http-fn backend)))
+    (cond
+     (async-fn
+      (let ((settled nil))
+        (condition-case err
+            (funcall async-fn url headers
+                     (lambda (resp)
+                       (unless settled
+                         (setq settled t)
+                         (funcall on-success resp)))
+                     (lambda (e)
+                       (unless settled
+                         (setq settled t)
+                         (funcall on-error e))))
+          (error
+           (unless settled
+             (setq settled t)
+             (funcall on-error err))
+           nil))))
+     ((eq sync-fn #'org-relay-ics--plz-request)
+      (org-relay-ics--plz-request-async url headers on-success on-error))
+     (t
+      (let ((ok nil)
+            (resp nil))
+        (condition-case err
+            (setq resp (funcall sync-fn url headers)
+                  ok t)
+          (error (funcall on-error err)))
+        (when ok
+          (funcall on-success resp))
+        nil)))))
 
 (defun org-relay-ics--fetch-raw (backend)
   "Fetch raw bytes for BACKEND.
@@ -361,54 +596,12 @@ Return `(:bytes STR :url-hash HEX :display STR)'."
          (raw-body
           (pcase (plist-get target :kind)
             (:file
-             (condition-case nil
-                 (with-temp-buffer
-                   (set-buffer-multibyte nil)
-                   (insert-file-contents-literally (plist-get target :path))
-                   (buffer-string))
-               (file-error
-                (org-relay-ics--error
-                 :file-error (format "Cannot read local ICS file: %s" display)
-                 :target display))))
+             (org-relay-ics--read-local-file (plist-get target :path) display))
             (:http
-             (let* ((raw-hdrs (org-relay-ics-headers backend))
-                    (headers (if (functionp raw-hdrs) (funcall raw-hdrs) raw-hdrs)))
-               (when headers
-                 (unless (proper-list-p headers)
-                   (org-relay-ics--error
-                    :invalid-headers
-                    "ICS `:headers' must be a list of (NAME . VALUE) pairs"))
-                 (dolist (pair headers)
-                   (unless (and (consp pair)
-                                (stringp (car pair))
-                                (not (string-blank-p (car pair)))
-                                (not (string-match-p "[\r\n:]" (car pair)))
-                                (stringp (cdr pair))
-                                (not (string-match-p "[\r\n]" (cdr pair))))
-                     (org-relay-ics--error
-                      :invalid-headers
-                      "ICS `:headers' contains an invalid header pair"))))
-               (let* ((resp (funcall (org-relay-ics-http-fn backend)
-                                     (plist-get target :url) headers))
-                      (status (and (listp resp) (plist-get resp :status)))
-                      (body (and (listp resp) (plist-get resp :body))))
-                 (cond
-                  ((and (integerp status) (<= 200 status 299))
-                   (or body ""))
-                  ((integerp status)
-                   (org-relay-ics--error
-                    (cond
-                     ((memq status '(401 403)) :auth)
-                     ((memq status '(404 410)) :not-found)
-                     ((= status 429) :rate-limited)
-                     ((<= 500 status 599) :server-error)
-                     (t :http-error))
-                    (format "ICS HTTP error %d for %s" status display)
-                    :status status :target display))
-                  (t
-                   (org-relay-ics--error
-                    :transport (format "Invalid HTTP response for %s" display)
-                    :target display)))))))))
+             (let* ((headers (org-relay-ics--resolve-headers backend display))
+                    (resp (funcall (org-relay-ics-http-fn backend)
+                                   (plist-get target :url) headers)))
+               (org-relay-ics--classify-http-response resp display))))))
     (list :bytes (org-relay-ics--to-unibyte raw-body)
           :url-hash url-hash
           :display display)))
@@ -1604,22 +1797,18 @@ Return `(:items ITEMS :seen SEEN :deleted-ids DELETED-IDS)'."
   "Return nil because calendar events map to non-TODO Org headings."
   nil)
 
-(cl-defmethod org-relay-backend-pull ((backend org-relay-ics) cursor)
-  "Pull calendar occurrences for BACKEND within its rolling window.
-Reconciles vanished in-window IDs from CURSOR in RAM with zero extra
-HTTP requests and returns a `:delta' pull plist."
-  (let* ((fetched (org-relay-ics--fetch-raw backend))
-         (cal (org-relay-ics--parse-ics (plist-get fetched :bytes)
-                                        (plist-get fetched :display)))
-         (url-hash (plist-get fetched :url-hash))
+(defun org-relay-ics--pull-from-bytes
+    (raw-bytes display url-hash days-back days-forward cursor now)
+  "Parse RAW-BYTES for DISPLAY and reconcile against CURSOR at NOW.
+URL-HASH identifies the feed, while DAYS-BACK and DAYS-FORWARD bound
+the rolling window.  Return a `:delta' pull plist."
+  (let* ((cal (org-relay-ics--parse-ics raw-bytes display))
          (tz (org-relay-ics--local-zone))
-         (dec (decode-time (funcall (org-relay-ics-now-fn backend)) tz))
+         (dec (decode-time (if (integerp now) (seconds-to-time now) now) tz))
          (today-abs (calendar-absolute-from-gregorian
                      (list (nth 4 dec) (nth 3 dec) (nth 5 dec))))
-         (w-start (org-relay-ics--local-midnight
-                   (- today-abs (org-relay-ics-days-back backend)) tz))
-         (w-end (org-relay-ics--local-midnight
-                 (+ today-abs (org-relay-ics-days-forward backend) 1) tz))
+         (w-start (org-relay-ics--local-midnight (- today-abs days-back) tz))
+         (w-end (org-relay-ics--local-midnight (+ today-abs days-forward 1) tz))
          (prior-seen (when (and (listp cursor)
                                 (equal (plist-get cursor :url-hash) url-hash)
                                 (listp (plist-get cursor :seen)))
@@ -1658,6 +1847,449 @@ HTTP requests and returns a `:delta' pull plist."
           :deleted-ids (append deleted-ids (nreverse extra-deleted))
           :next-cursor (list :url-hash url-hash
                              :seen (plist-get expanded :seen)))))
+
+(defun org-relay-ics--pull-from-fetched (backend fetched cursor)
+  "Build a `:delta' pull plist for BACKEND from FETCHED and CURSOR."
+  (org-relay-ics--pull-from-bytes
+   (plist-get fetched :bytes)
+   (plist-get fetched :display)
+   (plist-get fetched :url-hash)
+   (org-relay-ics-days-back backend)
+   (org-relay-ics-days-forward backend)
+   cursor
+   (funcall (org-relay-ics-now-fn backend))))
+
+(defun org-relay-ics--subprocess-load-dirs ()
+  "Return deduplicated `load-path' directories for the batch worker, or nil.
+Returns nil unless `org-relay-ics-async-parse-in-subprocess' is
+enabled, Emacs is interactive (or
+`org-relay-ics--force-subprocess-in-tests' is non-nil), the Emacs
+executable is available, and `org-relay-model' and `org-relay-ics'
+are locatable on `load-path'."
+  (when (and org-relay-ics-async-parse-in-subprocess
+             (or org-relay-ics--force-subprocess-in-tests (not noninteractive))
+             (stringp invocation-name)
+             (stringp invocation-directory)
+             (file-executable-p
+              (expand-file-name invocation-name invocation-directory)))
+    (let ((model-lib (locate-library "org-relay-model"))
+          (ics-lib (locate-library "org-relay-ics"))
+          (backend-lib (locate-library "org-relay-backend")))
+      (when (and model-lib ics-lib)
+        (delete-dups
+         (delq nil
+               (list (file-name-directory (expand-file-name model-lib))
+                     (and backend-lib
+                          (file-name-directory (expand-file-name backend-lib)))
+                     (file-name-directory (expand-file-name ics-lib)))))))))
+
+(defun org-relay-ics--write-temp-bytes (bytes)
+  "Write unibyte BYTES to a new `0600' temporary file and return its path."
+  (let ((path (with-file-modes #o600
+                (make-temp-file "org-relay-ics-feed-" nil ".ics"))))
+    (condition-case err
+        (let ((coding-system-for-write 'no-conversion))
+          (with-temp-buffer
+            (set-buffer-multibyte nil)
+            (insert (org-relay-ics--to-unibyte bytes))
+            (with-file-modes #o600
+              (write-region (point-min) (point-max) path nil 'silent)))
+          (set-file-modes path #o600)
+          path)
+      (error
+       (ignore-errors (delete-file path))
+       (signal (car err) (cdr err))))))
+
+(defun org-relay-ics--write-temp-eld (payload)
+  "Write Lisp PAYLOAD to a new `0600' temporary `.eld' file and return path."
+  (let ((path (with-file-modes #o600
+                (make-temp-file "org-relay-ics-req-" nil ".eld"))))
+    (condition-case err
+        (let ((coding-system-for-write 'utf-8-emacs-unix)
+              (print-length nil)
+              (print-level nil)
+              (print-circle nil))
+          (with-temp-buffer
+            (prin1 payload (current-buffer))
+            (insert "\n")
+            (with-file-modes #o600
+              (write-region (point-min) (point-max) path nil 'silent)))
+          (set-file-modes path #o600)
+          path)
+      (error
+       (ignore-errors (delete-file path))
+       (signal (car err) (cdr err))))))
+
+(defun org-relay-ics--cleanup-all-workers ()
+  "Terminate live parse worker subprocesses and remove owned temp files."
+  (let ((workers org-relay-ics--active-workers))
+    (setq org-relay-ics--active-workers nil)
+    (remove-hook 'kill-emacs-hook #'org-relay-ics--cleanup-all-workers)
+    (dolist (fn workers)
+      (ignore-errors (funcall fn)))))
+
+(defun org-relay-ics--worker-pull-file (req-file)
+  "Execute batch ICS pull described in REQ-FILE and print envelope to stdout.
+Binds `org-relay-ics--timezone', `utf-8-emacs-unix' output coding,
+and unbounded printer settings.  Writes `(:ok RESULT)' or
+`(:error SYM DATA)' to standard output."
+  (let ((coding-system-for-write 'utf-8-emacs-unix)
+        (print-length nil)
+        (print-level nil)
+        (print-circle nil)
+        (envelope nil))
+    (setq envelope
+          (condition-case err
+              (let* ((req (let ((coding-system-for-read 'utf-8-emacs-unix))
+                            (with-temp-buffer
+                              (insert-file-contents req-file)
+                              (goto-char (point-min))
+                              (read (current-buffer)))))
+                     (ics-file (plist-get req :ics-file))
+                     (display (or (plist-get req :display) "<ics>"))
+                     (url-hash (plist-get req :url-hash))
+                     (days-back (plist-get req :days-back))
+                     (days-forward (plist-get req :days-forward))
+                     (cursor (plist-get req :cursor))
+                     (now (plist-get req :now))
+                     (org-relay-ics--timezone (plist-get req :timezone))
+                     (raw-bytes
+                      (org-relay-ics--read-local-file ics-file display)))
+                (list :ok
+                      (org-relay-ics--pull-from-bytes
+                       raw-bytes display url-hash days-back days-forward
+                       cursor now)))
+            (error
+             (list :error (car err) (cdr err)))))
+    (prin1 envelope)
+    (terpri)))
+
+(defun org-relay-ics--dispatch-worker-output
+    (proc-status exit-status output display on-success on-error)
+  "Decode worker stdout OUTPUT for DISPLAY and call ON-SUCCESS or ON-ERROR.
+PROC-STATUS and EXIT-STATUS are the finished worker process status."
+  (if (not (and (eq proc-status 'exit) (eql exit-status 0)))
+      (funcall on-error
+               (list 'org-relay-source-error
+                     (format "ICS parse worker failed (%s %s) for %s"
+                             proc-status exit-status display)
+                     :reason :subprocess-error
+                     :target display))
+    (let ((parsed nil)
+          (read-ok nil))
+      (condition-case nil
+          (when (and (stringp output) (not (string-blank-p output)))
+            (setq parsed (car (read-from-string output))
+                  read-ok t))
+        (error nil))
+      (if (not read-ok)
+          (funcall on-error
+                   (list 'org-relay-source-error
+                         (format "ICS parse worker returned unreadable output for %s"
+                                 display)
+                         :reason :subprocess-error
+                         :target display))
+        (pcase parsed
+          (`(:ok ,res)
+           (funcall on-success res))
+          (`(:error ,(and (pred symbolp) sym) ,data)
+           (funcall on-error (cons sym (if (listp data) data (list data)))))
+          (_
+           (funcall on-error
+                    (list 'org-relay-source-error
+                          (format "ICS parse worker returned invalid envelope for %s"
+                                  display)
+                          :reason :subprocess-error
+                          :target display))))))))
+
+(defun org-relay-ics--parse-in-subprocess
+    (ics-file own-ics-file-p display url-hash days-back days-forward
+              cursor now-epoch timezone load-dirs on-success on-error)
+  "Parse ICS-FILE in a batch Emacs worker and report to ON-SUCCESS or ON-ERROR.
+Deletes ICS-FILE on cleanup only when OWN-ICS-FILE-P is non-nil.
+DISPLAY, URL-HASH, DAYS-BACK, DAYS-FORWARD, CURSOR, NOW-EPOCH,
+TIMEZONE, and LOAD-DIRS configure the worker request.  Return a
+zero-argument cancel thunk or nil."
+  (let ((req-file nil)
+        (stdout-buf nil)
+        (stderr-buf nil)
+        (stderr-proc nil)
+        (proc nil)
+        (timer nil)
+        (finished nil)
+        (cleanup nil))
+    (setq cleanup
+          (lambda ()
+            (unless finished
+              (setq finished t)
+              (setq org-relay-ics--active-workers
+                    (delq cleanup org-relay-ics--active-workers))
+              (unless org-relay-ics--active-workers
+                (remove-hook 'kill-emacs-hook #'org-relay-ics--cleanup-all-workers))
+              (when timer
+                (let ((tm timer))
+                  (setq timer nil)
+                  (ignore-errors (cancel-timer tm))))
+              (when proc
+                (let ((p proc))
+                  (setq proc nil)
+                  (ignore-errors (set-process-sentinel p #'ignore))
+                  (when (process-live-p p)
+                    (ignore-errors (delete-process p)))))
+              (when stderr-proc
+                (let ((sp stderr-proc))
+                  (setq stderr-proc nil)
+                  (ignore-errors (set-process-sentinel sp #'ignore))
+                  (when (process-live-p sp)
+                    (ignore-errors (delete-process sp)))))
+              (when (and stdout-buf (buffer-live-p stdout-buf))
+                (let (kill-buffer-query-functions)
+                  (ignore-errors (kill-buffer stdout-buf))))
+              (setq stdout-buf nil)
+              (when (and stderr-buf (buffer-live-p stderr-buf))
+                (let (kill-buffer-query-functions)
+                  (ignore-errors (kill-buffer stderr-buf))))
+              (setq stderr-buf nil)
+              (when (and req-file (file-exists-p req-file))
+                (ignore-errors (delete-file req-file)))
+              (setq req-file nil)
+              (when (and own-ics-file-p ics-file (file-exists-p ics-file))
+                (ignore-errors (delete-file ics-file)))
+              (setq ics-file nil))))
+    (condition-case err
+        (let* ((emacs-bin (expand-file-name invocation-name invocation-directory))
+               (payload (list :ics-file ics-file
+                              :display display
+                              :url-hash url-hash
+                              :days-back days-back
+                              :days-forward days-forward
+                              :cursor cursor
+                              :timezone timezone
+                              :now now-epoch)))
+          (setq req-file (org-relay-ics--write-temp-eld payload)
+                stdout-buf (generate-new-buffer " *org-relay-ics-worker*" t)
+                stderr-buf (generate-new-buffer " *org-relay-ics-worker-stderr*" t)
+                stderr-proc (make-pipe-process
+                             :name "org-relay-ics-worker-stderr"
+                             :buffer stderr-buf
+                             :coding 'utf-8-emacs-unix
+                             :noquery t
+                             :sentinel #'ignore))
+          (let ((cmd (append (list emacs-bin "--batch" "-Q")
+                             (cl-mapcan (lambda (dir) (list "-L" dir)) load-dirs)
+                             (list "-l" "org-relay-ics"
+                                   "--eval"
+                                   "(org-relay-ics--worker-pull-file (pop command-line-args-left))"
+                                   req-file)))
+                (default-directory temporary-file-directory))
+            (push cleanup org-relay-ics--active-workers)
+            (add-hook 'kill-emacs-hook #'org-relay-ics--cleanup-all-workers)
+            (setq proc
+                  (make-process
+                   :name "org-relay-ics-worker"
+                   :buffer stdout-buf
+                   :command cmd
+                   :coding 'utf-8-emacs-unix
+                   :connection-type 'pipe
+                   :noquery t
+                   :stderr stderr-proc
+                   :sentinel
+                   (lambda (p _event)
+                     (when (and (not finished)
+                                (not (process-live-p p)))
+                       (let ((exit-status (process-exit-status p))
+                             (proc-status (process-status p))
+                             (output (when (and stdout-buf
+                                                (buffer-live-p stdout-buf))
+                                       (with-current-buffer stdout-buf
+                                         (buffer-string)))))
+                         (funcall cleanup)
+                         (org-relay-ics--dispatch-worker-output
+                          proc-status exit-status output display
+                          on-success on-error))))))
+            (unless finished
+              (setq timer
+                    (run-at-time
+                     org-relay-ics--subprocess-timeout nil
+                     (lambda ()
+                       (unless finished
+                         (funcall cleanup)
+                         (funcall
+                          on-error
+                          (list 'org-relay-source-error
+                                (format "ICS parse worker timed out after %ss for %s"
+                                        org-relay-ics--subprocess-timeout display)
+                                :reason :timeout
+                                :target display)))))))
+            (unless finished
+              cleanup)))
+      (error
+       (ignore err)
+       (funcall cleanup)
+       (funcall on-error
+                (list 'org-relay-source-error
+                      (format "Failed to start ICS parse worker for %s" display)
+                      :reason :subprocess-error
+                      :target display))
+       nil))))
+
+(cl-defmethod org-relay-backend-pull ((backend org-relay-ics) cursor)
+  "Pull calendar occurrences for BACKEND within its rolling window.
+Reconciles vanished in-window IDs from CURSOR in RAM with zero extra
+HTTP requests and returns a `:delta' pull plist."
+  (org-relay-ics--pull-from-fetched
+   backend (org-relay-ics--fetch-raw backend) cursor))
+
+(cl-defmethod org-relay-backend-pull-async
+    ((backend org-relay-ics) cursor on-success on-error)
+  "Asynchronously pull calendar occurrences for BACKEND using CURSOR.
+Invokes ON-SUCCESS with the `:delta' pull plist or ON-ERROR with
+error data.  Offloads ICS parsing to a batch Emacs worker when
+`org-relay-ics-async-parse-in-subprocess' is enabled and libraries
+are locatable, falling back cleanly to in-process parsing.  Return a
+zero-argument cancel thunk or nil."
+  (let ((cancelled nil)
+        (active-cancel nil)
+        (target nil)
+        (target-ok nil))
+    (condition-case err
+        (setq target (org-relay-ics--resolve-target backend)
+              target-ok t)
+      (error (funcall on-error err)))
+    (when target-ok
+      (let* ((kind (plist-get target :kind))
+             (display (plist-get target :display))
+             (url-hash (secure-hash 'sha256 (plist-get target :canonical)))
+             (days-back (org-relay-ics-days-back backend))
+             (days-forward (org-relay-ics-days-forward backend))
+             (timezone org-relay-ics--timezone)
+             (load-dirs (org-relay-ics--subprocess-load-dirs)))
+        (cl-flet
+            ((finish-in-process (raw-bytes)
+               (unless cancelled
+                 (let ((res nil)
+                       (ok nil))
+                   (condition-case err
+                       (setq res (org-relay-ics--pull-from-fetched
+                                  backend
+                                  (list :bytes raw-bytes
+                                        :url-hash url-hash
+                                        :display display)
+                                  cursor)
+                             ok t)
+                     (error (funcall on-error err)))
+                   (when (and ok (not cancelled))
+                     (funcall on-success res)))))
+             (launch-subprocess (ics-file own-ics-file-p)
+               (unless cancelled
+                 (let ((now-epoch nil)
+                       (now-ok nil))
+                   (condition-case err
+                       (setq now-epoch (time-convert
+                                        (funcall (org-relay-ics-now-fn backend))
+                                        'integer)
+                             now-ok t)
+                     (error
+                      (when (and own-ics-file-p ics-file (file-exists-p ics-file))
+                        (ignore-errors (delete-file ics-file)))
+                      (funcall on-error err)))
+                   (when (and now-ok (not cancelled))
+                     (let* ((parse-done nil)
+                            (parse-c
+                             (org-relay-ics--parse-in-subprocess
+                              ics-file own-ics-file-p display url-hash
+                              days-back days-forward cursor now-epoch timezone
+                              load-dirs
+                              (lambda (res)
+                                (unless (or cancelled parse-done)
+                                  (setq parse-done t
+                                        active-cancel nil)
+                                  (funcall on-success res)))
+                              (lambda (err)
+                                (unless (or cancelled parse-done)
+                                  (setq parse-done t
+                                        active-cancel nil)
+                                  (funcall on-error err))))))
+                       (cond
+                        ((and cancelled (functionp parse-c))
+                         (funcall parse-c))
+                        ((and (not cancelled) (not parse-done))
+                         (setq active-cancel parse-c)))))))))
+          (pcase kind
+            (:file
+             (let ((path (plist-get target :path)))
+               (if load-dirs
+                   (launch-subprocess path nil)
+                 (let ((raw-bytes nil)
+                       (read-ok nil))
+                   (condition-case err
+                       (setq raw-bytes (org-relay-ics--read-local-file path display)
+                             read-ok t)
+                     (error (funcall on-error err)))
+                   (when read-ok
+                     (finish-in-process raw-bytes))))))
+            (:http
+             (let ((headers nil)
+                   (hdr-ok nil))
+               (condition-case err
+                   (setq headers (org-relay-ics--resolve-headers backend display)
+                         hdr-ok t)
+                 (error (funcall on-error err)))
+               (when hdr-ok
+                 (let* ((http-done nil)
+                        (http-c
+                         (org-relay-ics--http-dispatch-async
+                          backend (plist-get target :url) headers
+                          (lambda (resp)
+                            (unless (or cancelled http-done)
+                              (setq http-done t
+                                    active-cancel nil)
+                              (let ((raw-bytes nil)
+                                    (resp-ok nil))
+                                (condition-case err
+                                    (setq raw-bytes
+                                          (org-relay-ics--classify-http-response
+                                           resp display)
+                                          resp-ok t)
+                                  (error (funcall on-error err)))
+                                (when (and resp-ok (not cancelled))
+                                  (if load-dirs
+                                      (let ((temp-ics nil)
+                                            (write-ok nil))
+                                        (condition-case err
+                                            (setq temp-ics
+                                                  (org-relay-ics--write-temp-bytes
+                                                   raw-bytes)
+                                                  write-ok t)
+                                          (error
+                                           (ignore err)
+                                           (funcall
+                                            on-error
+                                            (list 'org-relay-source-error
+                                                  (format "Failed to stage ICS payload for %s"
+                                                          display)
+                                                  :reason :subprocess-error
+                                                  :target display))))
+                                        (when write-ok
+                                          (launch-subprocess temp-ics t)))
+                                    (finish-in-process raw-bytes))))))
+                          (lambda (err)
+                            (unless (or cancelled http-done)
+                              (setq http-done t
+                                    active-cancel nil)
+                              (funcall on-error err))))))
+                   (cond
+                    ((and cancelled (functionp http-c))
+                     (funcall http-c))
+                    ((and (not cancelled) (not http-done))
+                     (setq active-cancel http-c))))))))))
+      (lambda ()
+        (unless cancelled
+          (setq cancelled t)
+          (let ((c active-cancel))
+            (setq active-cancel nil)
+            (when (functionp c)
+              (funcall c))))))))
 
 (cl-defmethod org-relay-backend-get ((backend org-relay-ics) remote-id)
   "Fetch BACKEND's feed once and resolve REMOTE-ID (even outside window)."

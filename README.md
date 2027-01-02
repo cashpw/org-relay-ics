@@ -76,6 +76,11 @@ and optional `:map` property configuration (for example mapping `location`,
 - The disposable `:seen` cursor stores only a SHA-256 `:url-hash` and active
   in-window `(remote-id start-epoch end-epoch)` bounds so secret URLs never
   touch disk
+- Asynchronous pulls (`org-relay-backend-pull-async`) fetch HTTP feeds via
+  async `plz` and offload RFC 5545 parsing and `RRULE` expansion to a batch
+  Emacs subprocess by default (`org-relay-ics-async-parse-in-subprocess`),
+  falling back to in-process parsing when disabled or when required libraries
+  are unavailable on `load-path`
 
 ## Development
 
